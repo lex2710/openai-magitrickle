@@ -1,0 +1,159 @@
+name: Update OpenAI routing list
+
+on:
+  schedule:
+    - cron: "41 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: main
+
+      - name: Generate OpenAI and ChatGPT domains and IPv4 routes
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import ipaddress
+          import json
+          import socket
+          import urllib.request
+          from pathlib import Path
+
+          # Domains published in OpenAI's network recommendations.
+          # Root domains are included so namespace matching can cover subdomains.
+          DOMAINS = [
+              "auth.openai.com",
+              "chatgpt.com",
+              "ct.sendgrid.net",
+              "intercom.io",
+              "intercomcdn.com",
+              "oaistatic.com",
+              "oaiusercontent.com",
+              "openai.com",
+              "oaistatsig.com",
+              "android.chat.openai.com",
+              "auth0.openai.com",
+              "cdn.openaimerge.com",
+              "cdn.platform.openai.com",
+              "cdn.workos.com",
+              "challenges.cloudflare.com",
+              "chat.openai.com",
+              "desktop.chat.openai.com",
+              "forwarder.workos.com",
+              "frontend-apps-multi-region.workos.com",
+              "humb.apple.com",
+              "images.workoscdn.com",
+              "ios.chat.openai.com",
+              "js.intercomcdn.com",
+              "js.stripe.com",
+              "o207216.ingest.sentry.io",
+              "o33249.ingest.sentry.io",
+              "rum.browser-intake-datadoghq.com",
+              "setup.auth.openai.com",
+              "setup.workos.com",
+              "tcr9i.chat.openai.com",
+              "workos.imgix.net",
+              "ws.chatgpt.com",
+              "files.oaiusercontent.com",
+              "api.openai.com",
+              "platform.openai.com",
+          ]
+
+          def fetch(url):
+              request = urllib.request.Request(
+                  url, headers={"User-Agent": "openai-magitrickle-list-updater"}
+              )
+              with urllib.request.urlopen(request, timeout=45) as response:
+                  if response.status != 200:
+                      raise RuntimeError(f"HTTP {response.status}: {url}")
+                  return response.read()
+
+          domains = list(dict.fromkeys(d.lower().rstrip(".") for d in DOMAINS))
+          if len(domains) < 20:
+              raise RuntimeError(f"Domain list unexpectedly small: {len(domains)}")
+
+          # Resolve IPv4 A records. A /32 route is deliberately used rather than
+          # widening addresses into shared cloud-provider networks.
+          ipv4 = set()
+          for domain in domains:
+              try:
+                  for result in socket.getaddrinfo(
+                      domain, None, socket.AF_INET, socket.SOCK_STREAM
+                  ):
+                      ipv4.add(f"{ipaddress.IPv4Address(result[4][0])}/32")
+              except socket.gaierror:
+                  print(f"DNS: no IPv4 answer for {domain}")
+
+          if len(ipv4) < 5:
+              raise RuntimeError(f"Too few IPv4 addresses resolved: {len(ipv4)}")
+
+          # OpenAI's official Voice feed. These prefixes are documented for
+          # UDP/3478, but MagiTrickle IP routes are not port-specific.
+          voice = json.loads(fetch("https://openai.com/chatgpt-voice.json"))
+          voice_prefixes = set()
+          for item in voice.get("prefixes", []):
+              prefix = item.get("ipv4Prefix")
+              if prefix:
+                  network = ipaddress.ip_network(prefix, strict=False)
+                  if network.version == 4:
+                      voice_prefixes.add(str(network))
+
+          if not voice_prefixes:
+              raise RuntimeError("OpenAI ChatGPT Voice feed returned no IPv4 prefixes")
+
+          sorted_ipv4 = sorted(
+              ipv4,
+              key=lambda item: int(ipaddress.IPv4Address(item.split("/")[0]))
+          )
+          sorted_voice = sorted(
+              voice_prefixes,
+              key=lambda item: (
+                  int(ipaddress.IPv4Address(item.split("/")[0])),
+                  int(item.split("/")[1]),
+              ),
+          )
+
+          output = [
+              "# OpenAI and ChatGPT routing rules for MagiTrickle",
+              "# Generated daily from the sources listed in SOURCES.md",
+              "# DNS-derived IPv4 addresses are dynamic /32 host routes.",
+              "# ChatGPT Voice prefixes are official and documented for UDP port 3478.",
+              "# MagiTrickle routes by IP, not by port.",
+              "",
+              "# Domains",
+              *domains,
+              "",
+              "# IPv4 DNS A records (/32 host routes)",
+              *sorted_ipv4,
+              "",
+              "# Official ChatGPT Voice IPv4 prefixes (UDP/3478 documented)",
+              *sorted_voice,
+              "",
+          ]
+          Path("OpenAI.mtrickle").write_text("\n".join(output), encoding="utf-8")
+          print(
+              f"Generated {len(domains)} domains, {len(ipv4)} DNS IPv4 /32 routes, "
+              f"and {len(voice_prefixes)} official Voice IPv4 prefixes"
+          )
+          PY
+
+      - name: Commit changes if needed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add OpenAI.mtrickle
+          if git diff --cached --quiet; then
+            echo "OpenAI routing list is already up to date."
+          else
+            git commit -m "chore: update OpenAI and ChatGPT routing list"
+            git push
+          fi
