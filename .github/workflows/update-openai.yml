@@ -1,0 +1,31 @@
+name: Update OpenAI lists
+on:
+  schedule:
+    - cron: '27 3 * * *'
+  workflow_dispatch:
+  push:
+    paths:
+      - domains.txt
+      - scripts/update.py
+      - .github/workflows/update-openai.yml
+permissions:
+  contents: write
+concurrency:
+  group: openai-update
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/update.py
+      - name: Publish changes
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add OpenAI.mtrickle
+          if ! git diff --cached --quiet; then
+            git commit -m "Update OpenAI subscription"
+            git push
+          fi
